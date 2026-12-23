@@ -38,7 +38,7 @@ vermagic 的版本串在 `CONFIG_MODVERSIONS` 下会被 `same_magic()` 忽略，
 ├── configs/                示例目标机物料（6.1.138 ruyi）
 │   ├── device_6.1.138.config.gz
 │   └── vmlinux_6.1.138.btf
-├── build/                  5.10 / 5.15 构建脚本与预编译 agent
+├── build/                  5.10 / 5.15 构建脚本与各版本预编译 agent（含 6.1.138 GKI）
 ├── test/                   设备端冒烟测试
 ├── 自用/                   自用交互式加载菜单工具
 └── .github/workflows/build-agent.yml   云编译工作流
