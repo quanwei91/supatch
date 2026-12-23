@@ -1,0 +1,98 @@
+name: Build KPM Loader Agent
+
+# Compile the resident KPM loader agent against an exact GKI kernel commit and
+# a target device's /proc/config.gz, then statically gate the output against
+# the target's BTF struct module layout before shipping.
+#
+# Works for any GKI branch (6.1 / 6.6 / 6.12 ...): supply the exact kernel
+# commit/tag + the device's config.gz + BTF. Not a single "universal" .ko —
+# instead a deterministic per-kernel pipeline, which is the only sound way for
+# a standard LKM whose struct module ABI is fixed at compile time.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'GKI kernel git repo'
+        required: true
+        default: 'https://android.googlesource.com/kernel/common'
+      kernel_ref:
+        description: 'Exact commit or tag matching target kernel'
+        required: true
+        default: '0c3d559bcd85c64dae9c9c9687abbe5347fff3ad'
+      config_file:
+        description: 'Target /proc/config.gz path in repo (configs/...)'
+        required: true
+        default: 'configs/device_6.1.138.config.gz'
+      btf_file:
+        description: 'Target /sys/kernel/btf/vmlinux path in repo (configs/...)'
+        required: true
+        default: 'configs/vmlinux_6.1.138.btf'
+      clang_version:
+        description: 'LLVM/clang major version (17 for 6.1, 17+ for 6.6)'
+        required: true
+        default: '17'
+      artifact_name:
+        description: 'Output artifact name'
+        required: true
+        default: 'kpm_host-gki-6.1.138'
+
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang-${{ inputs.clang_version || '17' }} \
+            lld-${{ inputs.clang_version || '17' }} \
+            llvm-${{ inputs.clang_version || '17' }} \
+            libelf-dev flex bison bc build-essential \
+            aarch64-linux-gnu-gcc curl xz-utils
+
+      - name: Clone exact kernel tree
+        env:
+          KREPO: ${{ inputs.kernel_repo || 'https://android.googlesource.com/kernel/common' }}
+          KREF:  ${{ inputs.kernel_ref || '0c3d559bcd85c64dae9c9c9687abbe5347fff3ad' }}
+        run: |
+          mkdir -p /opt/kernel
+          cd /opt/kernel
+          git init -q
+          git remote add origin "$KREPO"
+          # shallow fetch of the exact commit (works for commit hashes on googlesource)
+          git fetch --depth=1 origin "$KREF" || git fetch --filter=blob:none origin "$KREF"
+          git checkout -q FETCH_HEAD
+          echo "=== kernel version ==="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+          git rev-parse HEAD
+
+      - name: Build agent
+        env:
+          KDIR: /opt/kernel
+          CONFIG: ${{ github.workspace }}/${{ inputs.config_file || 'configs/device_6.1.138.config.gz' }}
+          OUT: ${{ github.workspace }}/out/${{ inputs.artifact_name || 'kpm_host' }}.ko
+          CLANG_BIN: /usr/lib/llvm-${{ inputs.clang_version || '17' }}/bin
+        run: |
+          mkdir -p "$(dirname "$OUT")"
+          bash scripts/build_agent.sh
+
+      - name: Gate layout against target BTF
+        env:
+          BTF: ${{ github.workspace }}/${{ inputs.btf_file || 'configs/vmlinux_6.1.138.btf' }}
+          KO:  ${{ github.workspace }}/out/${{ inputs.artifact_name || 'kpm_host' }}.ko
+        run: |
+          python3 scripts/check_layout.py --btf "$BTF" --ko "$KO"
+
+      - name: Upload agent
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name || 'kpm_host' }}
+          path: out/*.ko
+          if-no-files-found: error

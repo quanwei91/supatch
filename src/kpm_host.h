@@ -60,26 +60,22 @@ struct kpm_image {
 	bool loaded;
 };
 
-/* kpm_host.c */
+/* kpm_host_core.c */
 long kpm_load_module(const void *data, unsigned long len, const char *args, const char *event, void *reserved);
-
-/* resident agent (data path) */
-extern struct kpm_image kpm_image;
-int kpm_is_loaded(void);
 void kpm_unload_current(void);
+int kpm_is_loaded(void);
+extern struct kpm_image kpm_image;
+extern u64 kpm_get_symbol(const char *name);
 
 /* kpm_ctl.c */
 int kpm_ctl_init(void);
 void kpm_ctl_exit(void);
 
-/* live symbol table (bootstrap anchor from userspace, replaces kprobe) */
+/* live symbol table (kpm_syms param, bootstrap anchor from userspace) */
 #define KPM_LIVE_MAX 64
 
 /* kpm_host_re.c */
 int kpm_apply_relocate_add(Elf64_Shdr *sechdrs, const char *strtab, unsigned int symindex, unsigned int relsec,
 			   struct kpm_image *img);
-
-/* symbol resolution backends */
-extern u64 kpm_get_symbol(const char *name);
 
 #endif /* _KPM_HOST_H_ */

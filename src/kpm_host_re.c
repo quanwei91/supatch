@@ -129,22 +129,23 @@ int kpm_apply_relocate_add(Elf64_Shdr *sechdrs, const char *strtab, unsigned int
 	Elf64_Rela *rel = (void *)sechdrs[relsec].sh_addr;
 
 	pr_alert("kpm: rl[%u] enter nsymtabsect=%u infosec=%u size=%lu nrel=%lu\n",
-		 relsec, symindex, sechdrs[relsec].sh_info, sechdrs[relsec].sh_size,
-		 sechdrs[relsec].sh_size / sizeof(*rel));
+		 relsec, symindex, sechdrs[relsec].sh_info,
+		 (unsigned long)sechdrs[relsec].sh_size,
+		 (unsigned long)(sechdrs[relsec].sh_size / sizeof(*rel)));
 	for (i = 0; i < sechdrs[relsec].sh_size / sizeof(*rel); i++) {
 		if (i < 8 || i % 128 == 0)
 			pr_alert("kpm: rl[%u] i=%u off=%llx type=%u sym=%u\n", relsec, i,
-				 rel[i].r_offset, ELF64_R_TYPE(rel[i].r_info),
-				 ELF64_R_SYM(rel[i].r_info));
+				 rel[i].r_offset, (unsigned int)ELF64_R_TYPE(rel[i].r_info),
+				 (unsigned int)ELF64_R_SYM(rel[i].r_info));
 		else if (i % 64 == 63)
-			pr_alert("kpm: rl-progress[%u] i=%u/%zu\n", relsec, i,
-				 sechdrs[relsec].sh_size / sizeof(*rel));
+			pr_alert("kpm: rl-progress[%u] i=%u/%lu\n", relsec, i,
+				 (unsigned long)(sechdrs[relsec].sh_size / sizeof(*rel)));
 		loc = (void *)sechdrs[sechdrs[relsec].sh_info].sh_addr + rel[i].r_offset;
 		if ((unsigned long)loc < (unsigned long)img->base ||
 		    (unsigned long)loc + 8 > (unsigned long)img->base + img->size) {
-			pr_err("kpm: reloc loc OOB: %px (base %px size %lu rel %u/%zu)\n",
-			       loc, img->base, img->size, i,
-			       sechdrs[relsec].sh_size / sizeof(*rel));
+			pr_err("kpm: reloc loc OOB: %px (base %px size %lu rel %u/%lu)\n",
+		       loc, img->base, (unsigned long)img->size, i,
+		       (unsigned long)(sechdrs[relsec].sh_size / sizeof(*rel)));
 			return -ENOEXEC;
 		}
 		sym = (Elf64_Sym *)sechdrs[symindex].sh_addr + ELF64_R_SYM(rel[i].r_info);

@@ -80,6 +80,7 @@ static long kpm_ctl_load(struct kpm_ctl_load __user *uarg)
 	arg.args[sizeof(arg.args) - 1] = '\0';
 
 	mutex_lock(&kpm_ctl_lock);
+
 	if (kpm_is_loaded()) {
 		mutex_unlock(&kpm_ctl_lock);
 		return -EBUSY;

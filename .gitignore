@@ -1,10 +1,9 @@
-# 自用工具不对外发布
-自用/
-
-# KPM 模块二进制（含闭源，不对外发布）
-*.kpm
-
-# 编译中间产物（保留 .ko/.arm64 预编译产物）
 *.o
-*.pyc
-__pycache__/
+*.ko
+*.mod
+*.mod.c
+*.usyms
+Module.symvers
+modules.order
+.*.cmd
+out/

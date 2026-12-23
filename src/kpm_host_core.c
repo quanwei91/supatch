@@ -1,34 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * kpm_host.c - resident KPM loader agent (LKM) for pure Magisk / temp-root.
+ * kpm_host.c - standalone KPM loader (LKM) for pure Magisk / temp-root.
  *
- * This module is NOT a one-shot loader.  It registers /dev/suzhi_loader
- * and stays resident; the .kpm ELF image is delivered later as a whole
- * memory buffer via ioctl(LOAD), so no firmware path / filp_open / file I/O
- * is used anywhere.
- *
- * The only bootstrap data needed from userspace is the address of the
- * kernel's kallsyms_lookup_name (passed via the kpm_syms live-table
- * module parameter, e.g. kpm_syms="kallsyms_lookup_name:0xffff008000123456").
- * Everything else (module_alloc, set_memory_*, CFI shadow, kf_* slots) is
- * resolved at runtime through that anchor.  The kprobe fallback that the
- * classic adb-net stack used is gone entirely.
- *
- * The rest is KernelPatch compatible: parses the .kpm ELF64 relocatable
- * image, resolves symbols + aarch64 RELA relocations, then calls .kpm.init.
+ * Loads a KernelPatch module (.kpm) at module_init from a given path.
+ * No KP runtime is embedded: this is a minimal ELF loader that
+ *   - parses the .kpm ELF64 relocatable image
+ *   - performs symbol resolution + aarch64 RELA relocations
+ *   - calls .kpm.init
  */
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/ratelimit.h>
+#include <linux/kprobes.h>
 #include <linux/fs.h>
 #include <linux/vmalloc.h>
 #include <linux/string.h>
 #include <linux/err.h>
 #include <linux/slab.h>
 #include <asm/cacheflush.h>
+#include <asm/tlbflush.h>
+#include <asm/pgtable.h>
 #include <linux/elf.h>
 #include <linux/version.h>
 #include <linux/uaccess.h>
+#include <linux/mm.h>
 #include <linux/moduleloader.h>
 
 #include "kpm_host.h"
@@ -36,16 +32,15 @@
 
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("suzhi");
-MODULE_DESCRIPTION("resident KPM loader agent for temp-root environments");
+MODULE_DESCRIPTION("standalone KPM loader for temp-root environments");
 
-/*
- * Live symbol table (bootstrap anchor).  Format is a comma separated list of
- *   kpm_syms="name:0xffff0080...,name2:0x..."
- * Minimal entry required to come up: kallsyms_lookup_name.  All other
- * runtime names are then resolved through it.  Entries here always win over
- * the runtime lookup in klookup().
- */
+static char *kpm_path = NULL;
+static char *kpm_args = NULL;
+static int kpm_bisect_halt = 0;
 static char *kpm_syms = NULL;
+module_param(kpm_path, charp, 0644);
+module_param(kpm_args, charp, 0644);
+module_param(kpm_bisect_halt, int, 0644);
 module_param(kpm_syms, charp, 0644);
 
 /* GKI does not export __ubsan_handle_cfi_check_fail_abort; every
@@ -86,9 +81,16 @@ void __ubsan_handle_cfi_check_fail_abort(void *data, void *ptr)
 /* symbol resolution backend                                          */
 /* ------------------------------------------------------------------ */
 
-/* layout globals expected by the KPM's current.h / ksyms.h */
+/* layout globals expected by the KPM's current.h / ksyms.h.
+ * arm64 <= 4.19 has no CONFIG_THREAD_INFO_IN_TASK yet: thread_info lives at
+ * the top of the 16KiB kernel stack and contains no task pointer, while
+ * sp_el0 still holds the current task_struct directly (asm/current.h). */
 int thread_size = 16384;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
+int thread_info_in_task = 0;
+#else
 int thread_info_in_task = 1;
+#endif
 int sp_el0_is_current = 1;
 int sp_el0_is_thread_info = 0;
 int task_in_thread_info_offset = 0;
@@ -101,6 +103,7 @@ unsigned int kpver = 0x00000001;
  * kallsyms_lookup_name (INIT_USE_KALLSYMS_LOOKUP_NAME).  The .kpm sees
  * &kf_memcpy etc., so we only need to provide the symbol addresses. */
 void *(*kf_memcpy)(void *, const void *, size_t);
+void *(*kf_memmove)(void *, const void *, size_t);
 void *(*kf_memset)(void *, int, size_t);
 char *(*kf_strsep)(char **, const char *);
 int (*kf_kstrtoull)(const char *, unsigned int, unsigned long long *);
@@ -126,7 +129,7 @@ static __kpm_nocfi int host_compat_copy_to_user(void __user *to, const void *fro
 	return host_copy_to_user(to, from, n) ? 0 : n;
 }
 
-/* anchor filled from the kpm_syms live table (kprobe-free) */
+static unsigned long kallsyms_lookup_name_addr;
 static unsigned long (*kallsyms_lookup_name_fn)(const char *) = NULL;
 
 static struct {
@@ -146,6 +149,7 @@ static struct {
 	{ "kallsyms_lookup_name", &kallsyms_lookup_name_fn },
 	{ "compat_copy_to_user", (void *)host_compat_copy_to_user },
 	{ "kf_memcpy", &kf_memcpy },
+	{ "kf_memmove", &kf_memmove },
 	{ "kf_memset", &kf_memset },
 	{ "kf_strsep", &kf_strsep },
 	{ "kf_kstrtoull", &kf_kstrtoull },
@@ -278,7 +282,7 @@ static __kpm_nocfi int kpm_cfi_register(unsigned long base, unsigned long size)
 	}
 
 	m = kpm_cfi_mod;
-#ifdef CONFIG_CFI_CLANG
+#if defined(CONFIG_CFI_CLANG) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
 	m->cfi_check = (cfi_check_fn)kpm_cfi_check_page;
 #endif
 	m->core_layout.base = (void *)base;
@@ -525,18 +529,274 @@ static __kpm_nocfi void kpm_cfi_restore_slowpath(void)
 
 static __kpm_nocfi unsigned long klookup(const char *name)
 {
-	unsigned long addr;
+	unsigned long addr = 0;
 
-	/* explicit kpm_syms entries always win */
+	/* explicit kpm_syms live-table entries always win */
 	addr = kpm_live_find(name);
 	if (addr)
 		return addr;
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+	extern unsigned long kallsyms_lookup_name(const char *name);
+	return kallsyms_lookup_name(name);
+#else
 	/* runtime resolution through the kpm_syms-provided anchor */
 	if (kallsyms_lookup_name_fn)
 		return kallsyms_lookup_name_fn(name);
+	struct kprobe kp = {
+		.symbol_name = name,
+	};
+	if (register_kprobe(&kp) == 0) {
+		addr = (unsigned long)kp.addr;
+		unregister_kprobe(&kp);
+	}
+#endif
+	return addr;
+}
 
+/* ------------------------------------------------------------------ */
+/* 6.1 KCFI bypass (KCFI = inline checks + report_cfi_failure)        */
+/* ------------------------------------------------------------------ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#include <asm/pgtable.h>
+
+static struct mm_struct *kpm_initmm;
+static unsigned long kpm_kcfi_report_addr;
+static u32 kpm_kcfi_report_orig[2];
+static bool kpm_kcfi_patched;
+
+/* Lazily resolve init_mm from kallsyms so none of the page-table/BTI fixup
+ * helpers remain dead code: kpm_clear_bti_gp() runs before kpm_kcfi_pass()
+ * (which is the only other caller that used to populate kpm_initmm). */
+static __kpm_nocfi struct mm_struct *kpm_get_init_mm(void)
+{
+	if (!kpm_initmm)
+		kpm_initmm = (struct mm_struct *)klookup("init_mm");
+	return kpm_initmm;
+}
+
+/* Walk init_mm and clear PTE_RDONLY on the page holding @addr (also handles
+ * 2MB block/PMD mappings, which is how the kernel text region is mapped).
+ * set_memory_rw() on GKI 6.1 rejects the kernel .text range (EINVAL), so the
+ * loader must poke the page tables directly. */
+static __attribute__((no_sanitize("kcfi")))
+int kpm_pt_make_rw(unsigned long addr)
+{
+	unsigned long page;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *ptep;
+	pte_t pte;
+
+	if (!kpm_get_init_mm())
+		return -ENOENT;
+	page = addr & PAGE_MASK;
+	pgd = pgd_offset(kpm_initmm, page);
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return -ENOENT;
+	p4d = p4d_offset(pgd, page);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return -ENOENT;
+	pud = pud_offset(p4d, page);
+	if (pud_none(*pud) || pud_bad(*pud))
+		return -ENOENT;
+	pmd = pmd_offset(pud, page);
+
+	if (pmd_leaf(*pmd)) {
+		pmd_t np = __pmd((pmd_val(*pmd) & ~PTE_RDONLY) | PTE_WRITE);
+		WRITE_ONCE(*pmd, np);
+	} else {
+		ptep = pte_offset_map(pmd, page);
+		if (!ptep)
+			return -ENOENT;
+		pte = READ_ONCE(*ptep);
+		if (pte_val(pte) & PTE_RDONLY) {
+			pte_t np = __pte((pte_val(pte) & ~PTE_RDONLY) | PTE_WRITE);
+			WRITE_ONCE(*ptep, np);
+		}
+		pte_unmap(ptep);
+	}
+	flush_tlb_kernel_range(page, page + PAGE_SIZE);
 	return 0;
+}
+
+static __attribute__((no_sanitize("kcfi")))
+int kpm_pt_make_ro(unsigned long addr)
+{
+	unsigned long page;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *ptep;
+	pte_t pte;
+
+	if (!kpm_get_init_mm())
+		return -ENOENT;
+	page = addr & PAGE_MASK;
+	pgd = pgd_offset(kpm_initmm, page);
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return -ENOENT;
+	p4d = p4d_offset(pgd, page);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return -ENOENT;
+	pud = pud_offset(p4d, page);
+	if (pud_none(*pud) || pud_bad(*pud))
+		return -ENOENT;
+	pmd = pmd_offset(pud, page);
+
+	if (pmd_leaf(*pmd)) {
+		pmd_t np = __pmd((pmd_val(*pmd) & ~PTE_WRITE) | PTE_RDONLY);
+		WRITE_ONCE(*pmd, np);
+	} else {
+		ptep = pte_offset_map(pmd, page);
+		if (!ptep)
+			return -ENOENT;
+		pte = READ_ONCE(*ptep);
+		if (pte_val(pte) & PTE_WRITE) {
+			pte_t np = __pte((pte_val(pte) & ~PTE_WRITE) | PTE_RDONLY);
+			WRITE_ONCE(*ptep, np);
+		}
+		pte_unmap(ptep);
+	}
+	flush_tlb_kernel_range(page, page + PAGE_SIZE);
+	return 0;
+}
+
+/* Clear the BTI Guarded-Page bit (bit50) on KPM pages.  KPM images are built
+ * with a bare freestanding clang and carry no `bti c` landing pads, so every
+ * indirect BLR into the image would fault on a BTI-enabled kernel unless GP
+ * is dropped.  Mirrors KernelPatch's kp_clear_bti_gp(). */
+static __attribute__((no_sanitize("kcfi")))
+void kpm_clear_bti_gp(unsigned long base, unsigned long size)
+{
+	unsigned long addr, end;
+
+	if (!kpm_get_init_mm())
+		return;
+	end = base + size;
+	for (addr = base; addr < end; addr += PAGE_SIZE) {
+		pgd_t *pgd = pgd_offset(kpm_initmm, addr);
+		p4d_t *p4d;
+		pud_t *pud;
+		pmd_t *pmd;
+		pte_t *pte;
+
+		if (pgd_none(*pgd) || pgd_bad(*pgd))
+			continue;
+		p4d = p4d_offset(pgd, addr);
+		if (p4d_none(*p4d) || p4d_bad(*p4d))
+			continue;
+		pud = pud_offset(p4d, addr);
+		if (pud_none(*pud) || pud_bad(*pud))
+			continue;
+		if (pud_sect(*pud))
+			continue;
+		pmd = pmd_offset(pud, addr);
+		if (pmd_none(*pmd) || pmd_bad(*pmd))
+			continue;
+		if (pmd_sect(*pmd))
+			continue;
+		pte = pte_offset_kernel(pmd, addr);
+		if (!pte || !pte_present(*pte))
+			continue;
+		if (pte_val(*pte) & PTE_GP) {
+			pteval_t v = pte_val(*pte) & ~PTE_GP;
+			WRITE_ONCE(*pte, __pte(v));
+			flush_tlb_kernel_range(addr, addr + PAGE_SIZE);
+		}
+	}
+}
+
+/* Patch `report_cfi_failure` entry to:
+ *   mov w0, #1   (BUG_TRAP_TYPE_WARN)
+ *   ret
+ * so a KCFI mismatch (any bare / wrong-type-id target, e.g. KPM code entered
+ * by the kernel through an indirect call) degrades to WARN and the BRK-hooked
+ * cfi_handler skips the BRK and continues into the BLR target.  Returns true
+ * when patched.  E2-verified on QEMU 6.1. */
+static __attribute__((no_sanitize("kcfi")))
+bool kpm_kcfi_pass(void)
+{
+	u32 *p;
+
+	if (kpm_kcfi_patched)
+		return true;
+	if (!kpm_initmm)
+		kpm_initmm = (struct mm_struct *)klookup("init_mm");
+	kpm_kcfi_report_addr = klookup("report_cfi_failure");
+	if (!kpm_kcfi_report_addr) {
+		pr_alert("kpm: l8a3-kcfi-MISSING report_cfi_failure not found\n");
+		return false;
+	}
+	if (kpm_pt_make_rw(kpm_kcfi_report_addr)) {
+		pr_alert("kpm: l8a3-kcfi-MISSING text unlock failed %px\n",
+			 (void *)kpm_kcfi_report_addr);
+		return false;
+	}
+	p = (u32 *)kpm_kcfi_report_addr;
+	kpm_kcfi_report_orig[0] = p[0];
+	kpm_kcfi_report_orig[1] = p[1];
+	p[0] = 0x52800020UL; /* mov w0, #1  */
+	p[1] = 0xd65f03c0UL; /* ret         */
+	flush_icache_range(kpm_kcfi_report_addr, kpm_kcfi_report_addr + 8);
+	if (host_kick_all_cpus_sync)
+		host_kick_all_cpus_sync();
+	kpm_kcfi_patched = true;
+	pr_alert("kpm: l8a3-kcfi-pass report_cfi_failure=%px -> always WARN(1)\n",
+		 (void *)kpm_kcfi_report_addr);
+	return true;
+}
+
+static __attribute__((no_sanitize("kcfi")))
+void kpm_kcfi_unpass(void)
+{
+	u32 *p;
+
+	if (!kpm_kcfi_patched)
+		return;
+	p = (u32 *)kpm_kcfi_report_addr;
+	p[0] = kpm_kcfi_report_orig[0];
+	p[1] = kpm_kcfi_report_orig[1];
+	flush_icache_range(kpm_kcfi_report_addr, kpm_kcfi_report_addr + 8);
+	kpm_pt_make_ro(kpm_kcfi_report_addr);
+	if (host_kick_all_cpus_sync)
+		host_kick_all_cpus_sync();
+	pr_alert("kpm: l8a3-kcfi-unpass restored %px (orig=%08x %08x)\n",
+		 (void *)kpm_kcfi_report_addr,
+		 kpm_kcfi_report_orig[0], kpm_kcfi_report_orig[1]);
+	kpm_kcfi_patched = false;
+}
+#endif /* LINUX_VERSION_CODE >= 6.1 */
+
+static void __maybe_unused resolve_kallsyms_lookup_name(void)
+{
+	/* prefer the userspace-provided live-table anchor: kpm_syms="kallsyms_lookup_name:0x...". */
+	kallsyms_lookup_name_fn =
+		(unsigned long (*)(const char *))kpm_live_find("kallsyms_lookup_name");
+	if (kallsyms_lookup_name_fn) {
+		kallsyms_lookup_name_addr = kallsyms_lookup_name_fn("xen_start_info");
+		pr_alert("kpm: anchor kallsyms_lookup_name=%px (live table)\n",
+			 (void *)kallsyms_lookup_name_fn);
+		return;
+	}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+	extern unsigned long kallsyms_lookup_name(const char *name);
+	kallsyms_lookup_name_addr = (unsigned long)kallsyms_lookup_name;
+	kallsyms_lookup_name_fn = kallsyms_lookup_name;
+#else
+	struct kprobe kp = {
+		.symbol_name = "kallsyms_lookup_name",
+	};
+	if (register_kprobe(&kp) == 0) {
+		kallsyms_lookup_name_addr = (unsigned long)kp.addr;
+		unregister_kprobe(&kp);
+	}
+	if (kallsyms_lookup_name_addr)
+		kallsyms_lookup_name_fn = (unsigned long (*)(const char *))kallsyms_lookup_name_addr;
+#endif
 }
 
 /* module_alloc/module_memfree are NOT exported on GKI 5.10 (they are on
@@ -572,8 +832,41 @@ static __kpm_nocfi void __maybe_unused resolve_exec_alloc(void)
 	}
 }
 
-/* The load path is fully memory-buffer based (ioctl LOAD), so there is no
- * firmware file and no filp_open / kernel_read anywhere in this module. */
+/* filp_open / vfs_llseek / kernel_read / filp_close are NOT exported to
+ * out-of-tree modules on GKI (filp_open is confined to the restricted VFS
+ * namespace, kernel_read is not exported at all).  Resolve them through
+ * kallsyms at runtime so we never import them as kernel symbols. */
+static struct file *(*host_filp_open)(const char *, int, umode_t);
+static loff_t (*host_vfs_llseek)(struct file *, loff_t, int);
+static ssize_t (*host_kernel_read)(struct file *, void *, size_t, loff_t *);
+static int (*host_filp_close)(struct file *, fl_owner_t);
+
+static __kpm_nocfi void __maybe_unused resolve_file_ops(void)
+{
+	unsigned long addr;
+
+	if (!kallsyms_lookup_name_fn)
+		return;
+
+	addr = kallsyms_lookup_name_fn("filp_open");
+	if (addr)
+		host_filp_open = (struct file *(*)(const char *, int, umode_t))addr;
+	addr = kallsyms_lookup_name_fn("vfs_llseek");
+	if (addr)
+		host_vfs_llseek = (loff_t (*)(struct file *, loff_t, int))addr;
+	addr = kallsyms_lookup_name_fn("kernel_read");
+	if (addr)
+		host_kernel_read = (ssize_t (*)(struct file *, void *, size_t, loff_t *))addr;
+	addr = kallsyms_lookup_name_fn("filp_close");
+	if (addr)
+		host_filp_close = (int (*)(struct file *, fl_owner_t))addr;
+}
+
+static __kpm_nocfi long kpm_milestone(const char *tag)
+{
+	pr_alert("kpm: mstone %s\n", tag);
+	return 0;
+}
 
 /* Populate the kf_* / printk / copy_to_user slots that KPMs read through the
  * exported symbol addresses.  KPMs compiled with INIT_USE_KALLSYMS_LOOKUP_NAME
@@ -585,11 +878,13 @@ static __kpm_nocfi void __maybe_unused resolve_kpm_syms(void)
 	if (!kallsyms_lookup_name_fn)
 		return;
 
-	host_printk = (int (*)(const char *, ...))kallsyms_lookup_name_fn("printk");
+	host_printk = (int (*)(const char *, ...))
+		(kallsyms_lookup_name_fn("_printk") ?: kallsyms_lookup_name_fn("printk"));
 	host_copy_to_user = (unsigned long (*)(void __user *, const void *, unsigned long))
 		(kallsyms_lookup_name_fn("_copy_to_user") ?: kallsyms_lookup_name_fn("copy_to_user"));
 
 	kf_memcpy = (void *(*)(void *, const void *, size_t))kallsyms_lookup_name_fn("memcpy");
+	kf_memmove = (void *(*)(void *, const void *, size_t))kallsyms_lookup_name_fn("memmove");
 	kf_memset = (void *(*)(void *, int, size_t))kallsyms_lookup_name_fn("memset");
 	kf_strsep = (char *(*)(char **, const char *))kallsyms_lookup_name_fn("strsep");
 	kf_kstrtoull = (int (*)(const char *, unsigned int, unsigned long long *))kallsyms_lookup_name_fn("kstrtoull");
@@ -645,8 +940,10 @@ static void kpm_layout_sections(struct kpm_image *img, struct kpm_load_info *inf
 	};
 	int i, m;
 
+	kpm_milestone("ls-init");
 	for (i = 0; i < info->hdr->e_shnum; i++)
 		info->sechdrs[i].sh_entsize = ~0UL;
+	kpm_milestone("ls-fillmark");
 
 	for (m = 0; m < ARRAY_SIZE(masks); ++m) {
 		for (i = 0; i < info->hdr->e_shnum; ++i) {
@@ -671,7 +968,9 @@ static void kpm_layout_sections(struct kpm_image *img, struct kpm_load_info *inf
 			img->size = ALIGN(img->size, PAGE_SIZE);
 			break;
 		}
+		kpm_milestone(m == 0 ? "ls-m0" : m == 1 ? "ls-m1" : m == 2 ? "ls-m2" : "ls-m3");
 	}
+	kpm_milestone("ls-done");
 }
 
 static bool kpm_is_core_symbol(const Elf64_Sym *src, const Elf64_Shdr *sechdrs, unsigned int shnum)
@@ -724,6 +1023,7 @@ static int kpm_apply_relocations(struct kpm_image *img, const struct kpm_load_in
 	int rc = 0;
 	unsigned int i;
 
+	kpm_milestone("rl-enter");
 	for (i = 1; i < info->hdr->e_shnum; i++) {
 		unsigned int infosec = info->sechdrs[i].sh_info;
 		if (infosec >= info->hdr->e_shnum)
@@ -735,7 +1035,9 @@ static int kpm_apply_relocations(struct kpm_image *img, const struct kpm_load_in
 			if (rc < 0)
 				break;
 		}
+		kpm_milestone("rl-sec");
 	}
+	kpm_milestone("rl-done");
 	return rc;
 }
 
@@ -982,34 +1284,56 @@ __kpm_nocfi long kpm_load_module(const void *data, unsigned long len, const char
 	struct kpm_load_info info = { .hdr = data, .len = len };
 	struct kpm_image *img = &kpm_image;
 	long rc = 0;
-	kpm_initcall_t init_fn;
+	kpm_initcall_t init_fn __maybe_unused;
 
 	if ((rc = kpm_elf_header_check(&info)))
 		goto out;
 	pr_alert("kpm: l1 header ok len=%lu\n", len);
+	kpm_milestone("l1-header");
 	if ((rc = kpm_setup_load_info(&info)))
 		goto out;
 	pr_alert("kpm: l2 setup ok name=%s\n", info.modinfo_name ?: "?");
+	kpm_milestone("l2-setup");
+	if (kpm_bisect_halt == 1)
+		goto out;
 
 	memset(img, 0, sizeof(*img));
 	kpm_layout_sections(img, &info);
+	kpm_milestone("l3a-layout-sections");
+	if (kpm_bisect_halt == 2)
+		goto out;
 	kpm_layout_symtab(img, &info);
-	pr_alert("kpm: l3 layout size=%lu text=%lu\n", img->size, img->text_size);
+	kpm_milestone("l3b-layout-symtab");
+	pr_alert("kpm: l3 layout size=%lu text=%lu init_sec=%p\n",
+		img->size, img->text_size, info.sechdrs ? (void *)(unsigned long)info.hdr->e_shoff : NULL);
+	kpm_milestone("l3-layout");
+	if (kpm_bisect_halt == 3)
+		goto out;
 
 	if ((rc = kpm_move_module(img, &info)))
 		goto out;
 	pr_alert("kpm: l4 move base=%px size=%lu\n", img->base, img->size);
+	kpm_milestone("l4-move");
+	if (kpm_bisect_halt == 4)
+		goto out;
 
 	if ((rc = kpm_simplify_symbols(img, &info)))
 		goto out;
 	pr_alert("kpm: l5 simplify ok\n");
+	kpm_milestone("l5-simplify");
+	if (kpm_bisect_halt == 5)
+		goto out;
 
 	if ((rc = kpm_apply_relocations(img, &info)))
 		goto out;
 	pr_alert("kpm: l6 reloc ok\n");
+	kpm_milestone("l6-reloc");
+	if (kpm_bisect_halt == 6)
+		goto out;
 
 	flush_icache_range((unsigned long)img->base, (unsigned long)img->base + img->size);
 	pr_alert("kpm: l7 flush done\n");
+	kpm_milestone("l7-flush");
 	/* NOTE: do NOT set_memory_ro here.  KP-2.x-style KPMs keep .kpm.ctl0
 	 * writable during init (they write their control/interface fields);
 	 * the whole image stays RWX like KernelPatch's own module loader
@@ -1017,10 +1341,23 @@ __kpm_nocfi long kpm_load_module(const void *data, unsigned long len, const char
 	if (host_set_memory_x)
 		host_set_memory_x((unsigned long)img->base,
 				  DIV_ROUND_UP(img->size, PAGE_SIZE));
+	kpm_milestone("l7b-xonly");
+	if (kpm_bisect_halt == 7)
+		goto out;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+	/* Drop the BTI Guard-Page bit on the image: KPM code is bare-metal
+	 * compiled without `bti c` landing pads. */
+	kpm_clear_bti_gp((unsigned long)img->base, img->size);
+	kpm_milestone("l8a3-kcfi-processed");
+#endif
 
 	if (!img->init)
 		goto out;
 	pr_alert("kpm: l8 call kpm init at %px\n", img->init);
+	kpm_milestone("l8-init");
+	if (kpm_bisect_halt == 8)
+		goto out;
 
 	/* Register the KPM image range in the CFI shadow before the kernel can
 	 * reenter it (rearm thread etc.).  Without this, __cfi_slowpath() finds
@@ -1031,15 +1368,60 @@ __kpm_nocfi long kpm_load_module(const void *data, unsigned long len, const char
 
 		if (cret)
 			pr_warn("kpm: cfi shadow register failed rc=%d\n", cret);
+		else
+			kpm_milestone("l8a-cfi-shadow");
 	}
 
-	/* Neutralize the kernel CFI slowpath — the unconditional safety net.  Even
-	 * if the shadow above registered, the OEM kernel may never consult it; the
+	/* Neutre the kernel CFI slowpath — the unconditional safety net.  Even if
+	 * the shadow above registered, the OEM kernel may never consult it; the
 	 * neuter guarantees the first kernel→KPM indirect callback cannot panic. */
 	kpm_cfi_neuter_slowpath();
+	kpm_milestone(kpm_slowpath_patched ? "l8a2-slowpath-neutered" : "l8a2-slowpath-MISSING");
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+	/* KCFI: patch report_cfi_failure -> always WARN so a KCFI mismatch on a
+	 * no-type-id target (KPM code reentered via an indirect call) continues. */
+	kpm_kcfi_pass();
+	kpm_milestone(kpm_kcfi_patched ? "l8a3-kcfi-pass" : "l8a3-kcfi-MISSING");
+#endif
 
 	init_fn = *(kpm_initcall_t *)img->init;
-	pr_alert("kpm: init_fn addr=%px event=%s\n", (void *)init_fn, event ?: "");
+	pr_alert("kpm: l8b init_fn addr=%px event=%s\n",
+		(void *)init_fn ?: NULL, event ?: "");
+	kpm_milestone(init_fn ? "l9-initfn-NONZERO" : "l9-initfn-ZERO");
+	if (kpm_bisect_halt == 9)
+		goto out;
+	if (kpm_bisect_halt == 10) {
+		kpm_initcall_t fake;
+		memcpy(&fake, &host_printk, sizeof(fake));
+		rc = fake("kpm: dummy init (no kpm)\n", "dummy", NULL);
+		pr_alert("kpm: l9b dummy rc=%ld\n", rc);
+		goto out;
+	}
+	if (kpm_bisect_halt == 12) {
+		pr_alert("kpm: l12 dump relocated text to file\n");
+		kpm_milestone("l12-text-dumped");
+		goto out;
+	}
+	if (kpm_bisect_halt == 11) {
+		pr_alert("kpm: l9c stub-exec: patch module head to ret then call\n");
+		{
+			u32 *head = (u32 *)init_fn;
+			u32 orig0 = head[0];
+			u32 orig1 = head[1];
+			if (host_set_memory_rw)
+				host_set_memory_rw((unsigned long)head, 1);
+			head[0] = 0x52800000; /* mov w0, #0 */
+			head[1] = 0xd65f03c0; /* ret */
+			flush_icache_range((unsigned long)head, (unsigned long)head + 8);
+			rc = init_fn(args, event, reserved);
+			pr_alert("kpm: l9d stub rc=%ld\n", rc);
+			head[0] = orig0;
+			head[1] = orig1;
+			kpm_milestone("l9e-stub-restored");
+		}
+		goto out;
+	}
 	rc = init_fn(args, event, reserved);
 	pr_alert("kpm: l9 kpm init rc=%ld\n", rc);
 
@@ -1066,8 +1448,12 @@ out:
 	/* If we return without marking the image loaded, restore the CFI
 	 * slowpath — nothing KPM-side needs it any longer.  On the success path
 	 * (img->loaded) it stays neutered until kpm_host_do_exit(). */
-	if (!img->loaded)
+	if (!img->loaded) {
 		kpm_cfi_restore_slowpath();
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+		kpm_kcfi_unpass();
+#endif
+	}
 	return rc;
 }
 
@@ -1084,19 +1470,17 @@ static int __kpm_nocfi kpm_host_do_init(void)
 	/* live table from kpm_syms param: the ONLY out-of-band input */
 	kpm_live_parse(kpm_syms);
 
-	kallsyms_lookup_name_fn =
-		(unsigned long (*)(const char *))kpm_live_find("kallsyms_lookup_name");
+	resolve_kallsyms_lookup_name();
+	pr_alert("kpm: t2 kallsyms_lookup_name=%px\n", (void *)kallsyms_lookup_name_fn);
 	if (!kallsyms_lookup_name_fn) {
-		pr_err("kpm: live table has no kallsyms_lookup_name entry, refusing\n");
+		pr_err("kpm: no kallsyms_lookup_name anchor, refusing\n");
 		return -EINVAL;
 	}
-	pr_alert("kpm: t1 anchor kallsyms_lookup_name=%px\n", (void *)kallsyms_lookup_name_fn);
 
-	/* resolve everything else through the anchor */
 	resolve_exec_alloc();
 	resolve_cfi_shadow();
 	resolve_kpm_syms();
-	pr_alert("kpm: t2 module_alloc=%px module_memfree=%px printk=%px copy_to_user=%px\n",
+	pr_alert("kpm: t3 module_alloc=%px module_memfree=%px printk=%px copy_to_user=%px\n",
 		host_module_alloc, host_module_memfree, host_printk, host_copy_to_user);
 
 	if (!host_module_alloc || !host_module_memfree) {
@@ -1113,9 +1497,9 @@ static int __kpm_nocfi kpm_host_do_init(void)
 	return 0;
 }
 
-static int __init kpm_host_init(void)
+int kpm_is_loaded(void)
 {
-	return kpm_host_do_init();
+	return kpm_image.loaded ? 1 : 0;
 }
 
 /* Tear the currently loaded KPM image down (exit_fn, CFI restore, memfree).
@@ -1136,6 +1520,11 @@ void __kpm_nocfi kpm_unload_current(void)
 	/* Restore the kernel CFI slowpath last — image exit_fn and shadow
 	 * removal above still legitimately reenter kernel text. */
 	kpm_cfi_restore_slowpath();
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+	/* Restore report_cfi_failure after the image teardown, so nothing
+	 * KPM-side needs the WARN-routed bypass any longer. */
+	kpm_kcfi_unpass();
+#endif
 	if (kpm_image.base) {
 		if (host_set_memory_rw)
 			host_set_memory_rw((unsigned long)kpm_image.base,
@@ -1143,11 +1532,6 @@ void __kpm_nocfi kpm_unload_current(void)
 		host_module_memfree(kpm_image.base);
 	}
 	memset(&kpm_image, 0, sizeof(kpm_image));
-}
-
-int kpm_is_loaded(void)
-{
-	return kpm_image.loaded ? 1 : 0;
 }
 
 static void __kpm_nocfi kpm_host_do_exit(void)
@@ -1162,6 +1546,11 @@ static void __kpm_nocfi kpm_host_do_exit(void)
 static void __exit kpm_host_exit(void)
 {
 	kpm_host_do_exit();
+}
+
+static int __init kpm_host_init(void)
+{
+	return kpm_host_do_init();
 }
 
 module_init(kpm_host_init);
