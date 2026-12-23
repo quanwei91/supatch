@@ -55,7 +55,7 @@ jobs:
             lld-${{ inputs.clang_version || '17' }} \
             llvm-${{ inputs.clang_version || '17' }} \
             libelf-dev flex bison bc build-essential \
-            aarch64-linux-gnu-gcc curl xz-utils
+            gcc-aarch64-linux-gnu curl xz-utils
 
       - name: Clone exact kernel tree
         env:
