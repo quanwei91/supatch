@@ -1,5 +1,6 @@
 *.o
 *.ko
+!build/kpm_host-gki-6.1.ko
 *.mod
 *.mod.c
 *.usyms
