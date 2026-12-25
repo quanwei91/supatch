@@ -7,6 +7,8 @@
 运行时解析全部内核符号，再通过 `/dev/suzhi_loader` 的 ioctl 把 `.kpm` 整包
 作为内存缓冲装载进内核。kprobe-free，不依赖 KernelSU / APatch API。
 
+> **先看免责声明**：本项目是个人研究/实验性分享，不是面向所有 Android 设备的通用成品。它基于 [KernelPatch](https://github.com/bmax121/KernelPatch) 的 KPM 机制移植或改写，且大量使用 AI/Agent 辅助生成；不保证适配你的机型、内核或系统。加载错配的 `.ko` 可能导致内核崩溃、无法开机或数据丢失，风险自负。详见 [DISCLAIMER.md](DISCLAIMER.md)；本项目以 GPL-2.0-or-later 发布（[LICENSE](LICENSE)），来源与致谢见文末。
+
 ## 核心认知：为什么需要云编译，而不是"一份通用 .ko"
 
 标准 LKM 的 `.gnu.linkonce.this_module` 段就是编译期的 `struct module` 布局，
@@ -38,7 +40,7 @@ vermagic 的版本串在 `CONFIG_MODVERSIONS` 下会被 `same_magic()` 忽略，
 ├── configs/                示例目标机物料（6.1.138 ruyi）
 │   ├── device_6.1.138.config.gz
 │   └── vmlinux_6.1.138.btf
-├── build/                  5.10 / 5.15 构建脚本与各版本预编译 agent（含 6.1.138 GKI）
+├── build/                  5.10 / 5.15 构建脚本与预编译 agent（含 6.1.138 标准 GKI 云构建件，加载前须核对 BTF）
 ├── test/                   设备端冒烟测试
 ├── 自用/                   自用交互式加载菜单工具
 └── .github/workflows/build-agent.yml   云编译工作流
@@ -56,9 +58,12 @@ Fork 本仓库后，在 Actions 里手动触发 `Build KPM Loader Agent`，填�
 | `btf_file` | 目标机 `/sys/kernel/btf/vmlinux` | `configs/vmlinux_6.1.138.btf` |
 | `clang_version` | LLVM 主版本 | `17`（6.1 用 17；6.6 用 17+） |
 
-工作流会克隆精确内核树、灌入配置、编译 agent，最后跑 `check_layout.py` 静态
-校验 `this_module` 大小与 `init`/`exit` 重定位偏移，通过后才上传产物。校验不
-通过不会产出 `.ko`，避免把会崩内核的件交出去。
+工作流会克隆精确内核树、灌入配置、编译 agent，最后运行 `check_layout.py` 对目标
+BTF 做静态布局核对。当前工作流将该步骤设为信息性（`continue-on-error: true`），
+不会阻止产物上传，因此不能把“构建成功/已上传”当作目标机可用的证明。仓库内
+`configs/vmlinux_6.1.138.btf` 的 `struct module` 为 1088B、`exit@984`，而云端
+标准 GKI 预编译件为 1024B、`exit@968`，两者不匹配。加载前请用目标机 BTF 核对布局
+与重定位偏移；校验不通过就不要加载。
 
 换 6.6 等分支：只需把 `kernel_ref` 换成目标机对应的精确 commit，并提供该机
 的 `config.gz` 与 `btf`，其余不变。
@@ -104,8 +109,26 @@ su -c './suzhi_loader load kpm_host.ko your.kpm'
 
 ## 说明
 
-KPM（`.kpm`）本身由项目内其它工具链编译，不在本仓库内。基于 GKI 5.10 设计，
-思路文档见 `suzhi.md`。仅供研究参考。
+KPM（`.kpm`）本身由项目内其它工具链编译，不在本仓库内。项目最早围绕 GKI 5.10
+设计，其后按目标内核的 BTF 与版本分别构建 agent；思路文档见 `suzhi.md`。
+本项目仅供研究参考，完整风险提示见 [DISCLAIMER.md](DISCLAIMER.md)。
 
-于 2026/12/24 构建 GKI 6.1 在 小米mixflip（Apatch）环境下通过冒烟测试，模块加载正常解析完整
-5.10 系参考设备为 "一加Ace竞速版"（Sukisu）环境。
+2026/12/24，按目标 BTF 布局（`struct module` 1088B、`exit@984`）构建的 GKI 6.1
+agent 在小米 MIX Flip（APatch）环境完成冒烟测试；5.10 系参考设备为一加 Ace
+竞速版（SukiSU）。上述结果只对应当时的构建与设备环境，不代表其它机型、内核提交、
+云端预编译件或其它 GKI 版本同样可用。
+
+## 来源、致谢与许可
+
+- 本项目基于 [bmax121/KernelPatch](https://github.com/bmax121/KernelPatch) 的 KPM
+  加载与重定位机制进行移植或改写，特别是 `src/kpm_host_core.c` 与
+  `src/kpm_host_re.c` 中相关的 ABI 适配和重定位逻辑；上游版权归 bmax121 及
+  KernelPatch 贡献者所有，感谢上游作者的公开实现。
+- 本项目按 **GPL-2.0-or-later** 发布，完整条款见 [LICENSE](LICENSE)；各源文件以
+  文件头 SPDX 标识（`GPL-2.0` 或 `GPL-2.0-or-later`）及版权声明为准。再分发时请
+  遵守 GPL，保留版权、许可与无担保声明，并标注你的修改。
+- 仓库代码与文档大量使用 AI/Agent 辅助生成；这不等同于全部内容均由 AI 生成，也
+  不表示所有设计或实现均为原创。欢迎按许可证学习、修改和分发，但请勿暗示原作者
+  为你修改后的版本背书。
+
+完整项目性质、风险、责任限制与第三方内容说明见 [DISCLAIMER.md](DISCLAIMER.md)。
